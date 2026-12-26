@@ -6,8 +6,12 @@ import Sortable from 'sortablejs';
 
 interface ActiveDownload extends DownloadStatus {
     childProcess?: SpawnedProcess;
+    /** Separate yt-dlp process that resolves the media title. */
+    titleProcess?: SpawnedProcess;
     /** Numeric, monotonic progress used by the download panel. */
     progressValue?: number;
+    /** Automatic restart attempts already used for this download. */
+    autoRetries?: number;
     /** Vault-relative files this download produced (from yt-dlp output). */
     outputPaths?: string[];
 }
@@ -102,6 +106,7 @@ const DEVICE_STATE_SCHEMA_VERSION = 1;
 const DELETED_PATH_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const RECENT_DOWNLOAD_OUTPUT_TTL_MS = 15 * 60 * 1000;
 const ADDED_NOTICE_DEDUPE_MS = 60 * 1000;
+const MAX_AUTO_DOWNLOAD_RETRIES = 1;
 const AUDIO_EXTENSIONS = ['mp3', 'wav', 'ogg', 'opus', 'm4a', 'm4b', 'weba', 'aac', 'flac', 'aif', 'aiff', 'caf'];
 const VIDEO_EXTENSIONS = ['mp4', 'webm', 'ogv', 'mkv', '3gp'];
 const SUPPORTED_MEDIA_EXTENSIONS = [...VIDEO_EXTENSIONS, ...AUDIO_EXTENSIONS];
@@ -113,9 +118,10 @@ export default class CrossPlayerPlugin extends Plugin {
     listView: CrossPlayerListView | null = null;
     mainView: CrossPlayerMainView | null = null;
     activeDownloads: ActiveDownload[] = [];
-    // Monotonic total progress for the current download batch: adding a new
-    // download or dropping a finished one must never rewind the total bar.
-    private aggregateDownloadProgress: number = 0;
+    // Finished downloads that already left activeDownloads still count in the
+    // current batch's total progress, so removing a finished row does not make
+    // the total jump. Reset when the batch is empty.
+    private completedDownloadCount: number = 0;
     // One "added to queue" notice per path, even when several vault events
     // report the same file while a download or sync settles.
     private notifiedAdditions: Map<string, number> = new Map();
@@ -2745,6 +2751,43 @@ export default class CrossPlayerPlugin extends Plugin {
     }
 
     /**
+     * Ask yt-dlp for the media title before the real download starts, so the
+     * download row shows the title even when the download fails before yt-dlp
+     * prints a destination file name.
+     */
+    private resolveDownloadTitle(download: ActiveDownload, link: string, ytPath: string, cwd: string, env: Record<string, string | undefined>) {
+        const spawn = this.getSpawnFunction();
+        if (!spawn) return;
+        try {
+            const titleProcess = spawn(ytPath, ['--get-title', '--no-playlist', link], { cwd, env });
+            download.titleProcess = titleProcess;
+            let output = '';
+            titleProcess.stdout?.on('data', (data: Uint8Array | string) => {
+                output += data.toString();
+                if (output.length > 4096) output = output.slice(-4096);
+            });
+            titleProcess.on('close', () => {
+                if (download.titleProcess === titleProcess) download.titleProcess = undefined;
+                const title = output
+                    .split(/\r?\n/)
+                    .map(line => line.trim())
+                    .find(line => line.length > 0 && !line.startsWith('[info]') && !line.startsWith('ERROR'));
+                if (!title) return;
+                // Only fill the placeholder link; a real file name from yt-dlp wins.
+                if (!download.name || download.name === link) {
+                    download.name = title;
+                    this.listView?.updateDownloadProgress();
+                }
+            });
+            titleProcess.on('error', () => {
+                if (download.titleProcess === titleProcess) download.titleProcess = undefined;
+            });
+        } catch (error) {
+            console.warn('[Cross Player] Could not resolve download title', error);
+        }
+    }
+
+    /**
      * yt-dlp writes every stream to a temporary fragment first
      * (`Title.f137.mp4`, `Title.part`, ...). Those are not user media: queuing
      * them produced duplicate entries, notice spam and a queue that kept
@@ -2795,7 +2838,7 @@ export default class CrossPlayerPlugin extends Plugin {
     getAggregateDownloadProgress(): number {
         const downloads = this.activeDownloads;
         if (downloads.length === 0) {
-            this.aggregateDownloadProgress = 0;
+            this.resetAggregateDownloadProgress();
             return 0;
         }
 
@@ -2803,18 +2846,18 @@ export default class CrossPlayerPlugin extends Plugin {
         for (const download of downloads) {
             total += this.getDownloadProgressValue(download);
         }
-        const average = total / downloads.length;
 
-        // Monotonic within a batch: a download joining at 0% or a completed
-        // one leaving the list must not drag the total backwards.
-        if (average > this.aggregateDownloadProgress) {
-            this.aggregateDownloadProgress = average;
-        }
-        return this.aggregateDownloadProgress;
+        // Count every item in the current batch: active downloads plus ones
+        // that already completed and left the list. A newly added download
+        // adds a 0% item, so the total reflects the extra work instead of
+        // staying frozen.
+        const count = downloads.length + this.completedDownloadCount;
+        const aggregate = (total + this.completedDownloadCount * 100) / count;
+        return Math.min(100, Math.max(0, aggregate));
     }
 
     private resetAggregateDownloadProgress() {
-        this.aggregateDownloadProgress = 0;
+        this.completedDownloadCount = 0;
     }
 
     private async finalizeCompletedDownload(outputPaths: string[], watchedFolder: string) {
@@ -2968,14 +3011,13 @@ export default class CrossPlayerPlugin extends Plugin {
                 env['PATH'] = extraPaths.join(':') + (env['PATH'] ? ':' + env['PATH'] : '');
             }
 
+            this.resolveDownloadTitle(downloadStatus, link, ytPath, cwd, env);
             const child = spawn(ytPath, args, { cwd: cwd, env });
             downloadStatus.childProcess = child;
 
             child.stdout?.on('data', (data: Uint8Array | string) => {
                 const lines = data.toString().split('\n');
                 for (const line of lines) {
-                    const trimmedLine = line.trim();
-
                     const outputMatch = line.match(/(?:Destination:|Merging formats into)\s+"?([^"]+?)"?\s*$/);
                     if (outputMatch && outputMatch[1]) {
                         this.setDownloadNameFromPath(downloadStatus, outputMatch[1]);
@@ -2987,12 +3029,6 @@ export default class CrossPlayerPlugin extends Plugin {
                                 downloadStatus.outputPaths.push(outputPath);
                             }
                         }
-                    }
-
-                    // The first line might be the title due to --get-title
-                    if (trimmedLine && !trimmedLine.startsWith('[') && downloadStatus.name === link) {
-                        downloadStatus.name = trimmedLine;
-                        this.listView?.updateDownloadProgress();
                     }
 
                     if (line.includes('[download]')) {
@@ -3015,18 +3051,6 @@ export default class CrossPlayerPlugin extends Plugin {
                             downloadStatus.eta = etaMatch[1];
                         }
                         this.listView?.updateDownloadProgress();
-                    }
-                    if (line.includes('[youtube]')) {
-                        // Extract title from youtube metadata line: [youtube] <id>: Downloading webpage
-                        // We need another way to get the title quickly.
-                        // Actually, yt-dlp prints the title if we use --print title.
-                        // But let's look for info logs.
-                    }
-                    if (line.includes('[info]')) {
-                        const titleMatch = line.match(/\[info\]\s+(.*?):\s+Downloading/);
-                        if (titleMatch && titleMatch[1]) {
-                            downloadStatus.name = titleMatch[1];
-                        }
                     }
                     if (line.includes('[download] Destination:')) {
                         this.setDownloadNameFromPath(downloadStatus, line.split('Destination:')[1]);
@@ -3071,6 +3095,14 @@ export default class CrossPlayerPlugin extends Plugin {
 
             child.on('close', (code: number | null) => {
                 // If code is null/signal, it might be killed manually
+                const params = downloadStatus.params;
+                const canAutoRetry = code !== 0
+                    && code !== null
+                    && downloadStatus.status !== 'paused'
+                    && this.activeDownloads.includes(downloadStatus)
+                    && !!params
+                    && (downloadStatus.autoRetries ?? 0) < MAX_AUTO_DOWNLOAD_RETRIES;
+
                 if (code === 0) {
                     downloadStatus.status = 'completed';
                     this.setDownloadProgress(downloadStatus, 100);
@@ -3082,6 +3114,22 @@ export default class CrossPlayerPlugin extends Plugin {
                     window.setTimeout(() => {
                         void this.finalizeCompletedDownload(outputPaths, watchedFolder ?? '');
                     }, 2000);
+                } else if (canAutoRetry) {
+                    // One automatic retry before showing an error: yt-dlp
+                    // failures are often transient (network or extraction).
+                    downloadStatus.autoRetries = (downloadStatus.autoRetries ?? 0) + 1;
+                    downloadStatus.status = 'downloading';
+                    downloadStatus.error = undefined;
+                    downloadStatus.progressValue = 0;
+                    downloadStatus.progress = '0%';
+                    downloadStatus.speed = '0';
+                    downloadStatus.eta = '?';
+                    downloadStatus.outputPaths = [];
+                    window.setTimeout(() => {
+                        if (this.activeDownloads.includes(downloadStatus) && !downloadStatus.childProcess) {
+                            void this.startDownload(link, quality, type, cwd, downloadId);
+                        }
+                    }, 1500);
                 } else if (downloadStatus.status !== 'paused' && code !== null) {
                     // Only mark error if not paused and not manually killed (though killed usually gives null code or signal)
                     // If we killed it for pause, we set status to 'paused' BEFORE calling kill, so we check that.
@@ -3094,9 +3142,12 @@ export default class CrossPlayerPlugin extends Plugin {
 
                 if (downloadStatus.status === 'completed') {
                     window.setTimeout(() => {
+                        const wasInList = this.activeDownloads.some(d => d.id === downloadId);
                         this.activeDownloads = this.activeDownloads.filter(d => d.id !== downloadId);
                         if (this.activeDownloads.length === 0) {
                             this.resetAggregateDownloadProgress();
+                        } else if (wasInList) {
+                            this.completedDownloadCount += 1;
                         }
                         this.listView?.updateDownloadProgress();
                     }, 5000);
@@ -3118,6 +3169,7 @@ export default class CrossPlayerPlugin extends Plugin {
             if (dl.childProcess) {
                 dl.childProcess.kill();
             }
+            dl.titleProcess?.kill();
             this.activeDownloads = this.activeDownloads.filter(d => d.id !== id);
             if (this.activeDownloads.length === 0) {
                 this.resetAggregateDownloadProgress();
@@ -3144,6 +3196,8 @@ export default class CrossPlayerPlugin extends Plugin {
             const url: string = params.url;
             const quality: string = params.quality;
             const type: 'video' | 'audio' = params.type;
+            // A manual retry gets its own automatic retry again.
+            dl.autoRetries = 0;
 
             // Re-resolve cwd just in case, though we could store it in params too
             const { downloadFolder, watchedFolder } = this.data.settings;
@@ -3699,7 +3753,7 @@ class CrossPlayerSettingTab extends PluginSettingTab {
 
         this.wireSpeedPresetsRow(new Setting(containerEl)
             .setName('Speed Presets')
-            .setDesc('Comma-separated speeds for the queue presets dropdown. Leave empty to hide it.'));
+            .setDesc('Comma-separated speeds for the queue Presets menu. Leave empty to hide it.'));
 
         this.wireSleepTimerPresetsRow(new Setting(containerEl)
             .setName('Sleep Timer Presets')
@@ -4143,25 +4197,28 @@ class CrossPlayerListView extends ItemView {
 
         const presets = this.plugin.getSpeedPresets();
         if (presets.length > 0) {
-            const presetSelect = speedContainer.createEl('select', { cls: 'cross-player-speed-presets' });
-            presetSelect.ariaLabel = 'Speed presets';
-            const placeholder = presetSelect.createEl('option', { text: 'Presets', value: '' });
-            placeholder.disabled = true;
-            for (const preset of presets) {
-                presetSelect.createEl('option', { text: `${preset.toFixed(1)}x`, value: preset.toFixed(1) });
-            }
-            this.syncPresetSelection(presetSelect, speed);
-            presetSelect.onchange = async () => {
-                const parsed = parseFloat(presetSelect.value);
-                if (!isFinite(parsed)) return;
-                this.captureScrollPosition();
-                if (this.plugin.mainView) {
-                    await this.plugin.mainView.setPlaybackSpeed(parsed);
-                } else {
-                    this.plugin.data.playbackSpeed = Math.min(10, Math.max(0.1, parsed));
-                    await this.plugin.saveData(false);
-                    this.updateSpeedDisplay();
+            // A fixed "Presets" button opens the speed list. The current speed
+            // is shown only in the speed display next to it, so the control is
+            // never repeated and always lists the presets.
+            const presetBtn = speedContainer.createEl('button', { cls: 'cross-player-speed-presets' });
+            presetBtn.type = 'button';
+            presetBtn.ariaLabel = 'Speed presets';
+            presetBtn.createSpan({ text: 'Presets' });
+            const presetChevron = presetBtn.createSpan({ cls: 'cross-player-speed-presets-chevron' });
+            setIcon(presetChevron, 'chevron-down');
+            presetBtn.onclick = (evt) => {
+                evt.stopPropagation();
+                const currentSpeed = this.plugin.data.playbackSpeed || 1.0;
+                const menu = new Menu();
+                for (const preset of presets) {
+                    menu.addItem(item => item
+                        .setTitle(`${preset.toFixed(1)}x`)
+                        .setChecked(Math.abs(currentSpeed - preset) < 0.05)
+                        .onClick(() => {
+                            void this.applyPresetSpeed(preset);
+                        }));
                 }
+                menu.showAtMouseEvent(evt);
             };
         }
 
@@ -4602,6 +4659,19 @@ class CrossPlayerListView extends ItemView {
             addAction('x', 'Cancel download', () => this.plugin.cancelDownload(download.id));
         }
     }
+    private async applyPresetSpeed(preset: number) {
+        if (!isFinite(preset)) return;
+        this.captureScrollPosition();
+        const clamped = Math.min(10, Math.max(0.1, preset));
+        if (this.plugin.mainView) {
+            await this.plugin.mainView.setPlaybackSpeed(clamped);
+        } else {
+            this.plugin.data.playbackSpeed = clamped;
+            await this.plugin.saveData(false);
+            this.updateSpeedDisplay();
+        }
+    }
+
     updateSpeedDisplay() {
         const speedEl = this.contentEl.querySelector<HTMLElement>(".cross-player-speed-display");
         if (speedEl) {
@@ -4609,26 +4679,6 @@ class CrossPlayerListView extends ItemView {
             speedEl.setText(`Speed: ${speed.toFixed(1)}x`);
             this.updateStatsDisplay();
         }
-        const presetSelect = this.contentEl.querySelector<HTMLSelectElement>(".cross-player-speed-presets");
-        if (presetSelect) {
-            this.syncPresetSelection(presetSelect, this.plugin.data.playbackSpeed || 1.0);
-        }
-    }
-
-    private syncPresetSelection(select: HTMLSelectElement, speed: number) {
-        // Show the matching preset when the current speed equals one,
-        // otherwise fall back to the placeholder so the dropdown never
-        // displays a preset that isn't active.
-        const key = speed.toFixed(1);
-        let matched = false;
-        for (let i = 0; i < select.options.length; i++) {
-            const option = select.options[i];
-            if (option.value !== '' && option.value === key) {
-                matched = true;
-                break;
-            }
-        }
-        select.value = matched ? key : '';
     }
 
 }
@@ -4846,10 +4896,11 @@ class CrossPlayerMainView extends ItemView {
         container.addClass('cross-player-no-outline');
 
         // Keyboard shortcuts handler.
-        // Registered on the document instead of the container because opening
-        // the player focuses the video element: keydown events bubble from it to
-        // the document, whereas the native controls do not seek with the arrow
-        // keys inside Obsidian.
+        // Registered on the document in the capture phase so it runs before
+        // the browser's native video controls. Without that, the native
+        // controls also seek on ArrowLeft/ArrowRight (by a duration-based step
+        // in Chromium), which made the jump larger than the configured seconds
+        // in long files.
         const keyDoc = container.ownerDocument;
         this.registerDomEvent(keyDoc, 'keydown', (e: KeyboardEvent) => {
             if (!this.videoEl || !this.currentItem) return;
@@ -4884,14 +4935,18 @@ class CrossPlayerMainView extends ItemView {
                     break;
                 case 'ArrowRight':
                     e.preventDefault();
+                    e.stopPropagation();
+                    e.stopImmediatePropagation();
                     this.seek(seekSecondsForward);
                     break;
                 case 'ArrowLeft':
                     e.preventDefault();
+                    e.stopPropagation();
+                    e.stopImmediatePropagation();
                     this.seek(-seekSecondsBackward);
                     break;
             }
-        });
+        }, { capture: true });
 
         // Wrapper for video and overlay to manage events cleanly
         this.videoWrapperEl = container.createDiv({ cls: 'cross-player-video-wrapper' });

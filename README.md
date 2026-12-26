@@ -12,7 +12,7 @@ A powerful media player plugin for Obsidian focused on seamless playback across 
 - **Enhanced Audio Experience**: Audio files feature a dedicated placeholder with a music icon and file name, keeping the interface clean and informative.
 - **Smart Resume**: Automatically resumes where you left off. New files start paused; in-progress files auto-play.
 - **Auto-play Next**: Automatically plays the next unread item in the queue when the current one finishes (configurable).
-- **Variable Speed**: Adjustable playback speed (default 2x) with persistence per session.
+- **Variable Speed**: Adjustable playback speed (default 2x) with persistence per session. The queue header shows the current speed and a **Presets** button that always lists your configured preset speeds.
 - **Subtitle Support**: 
   - Supports sidecar `.vtt` and `.srt` files (must have the same name as the media file).
   - Automatically detects and enables embedded subtitle tracks.
@@ -43,7 +43,7 @@ A powerful media player plugin for Obsidian focused on seamless playback across 
 - **Built-in Downloader**: Download videos or audio directly from YouTube using `yt-dlp`.
 - **Batch Processing**: Paste multiple links (one per line) to queue several downloads at once.
 - **Quality Options**: Choose between Video (Best, 1080p, 720p, 480p) or Audio-only (mp3).
-- **Collapsible Progress**: Monitor active downloads in a dedicated, collapsible section at the bottom of the queue.
+- **Collapsible Progress**: Monitor active downloads in a dedicated, collapsible section at the bottom of the queue. Each row shows the media title (even if the download fails), the batch total counts every file you add, and a failed download is retried once automatically before an error is shown.
 
 > For Android users, please note that you should use [Seal](https://github.com/JunkFood02/Seal) for downloading YouTube videos, as this feature does not work on mobile.
 

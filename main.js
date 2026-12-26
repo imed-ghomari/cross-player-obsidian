@@ -2619,6 +2619,7 @@ var DEVICE_STATE_SCHEMA_VERSION = 1;
 var DELETED_PATH_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1e3;
 var RECENT_DOWNLOAD_OUTPUT_TTL_MS = 15 * 60 * 1e3;
 var ADDED_NOTICE_DEDUPE_MS = 60 * 1e3;
+var MAX_AUTO_DOWNLOAD_RETRIES = 1;
 var AUDIO_EXTENSIONS = ["mp3", "wav", "ogg", "opus", "m4a", "m4b", "weba", "aac", "flac", "aif", "aiff", "caf"];
 var VIDEO_EXTENSIONS = ["mp4", "webm", "ogv", "mkv", "3gp"];
 var SUPPORTED_MEDIA_EXTENSIONS = [...VIDEO_EXTENSIONS, ...AUDIO_EXTENSIONS];
@@ -2628,9 +2629,10 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
     this.listView = null;
     this.mainView = null;
     this.activeDownloads = [];
-    // Monotonic total progress for the current download batch: adding a new
-    // download or dropping a finished one must never rewind the total bar.
-    this.aggregateDownloadProgress = 0;
+    // Finished downloads that already left activeDownloads still count in the
+    // current batch's total progress, so removing a finished row does not make
+    // the total jump. Reset when the batch is empty.
+    this.completedDownloadCount = 0;
     // One "added to queue" notice per path, even when several vault events
     // report the same file while a download or sync settles.
     this.notifiedAdditions = /* @__PURE__ */ new Map();
@@ -4745,6 +4747,45 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
       download.name = name;
   }
   /**
+   * Ask yt-dlp for the media title before the real download starts, so the
+   * download row shows the title even when the download fails before yt-dlp
+   * prints a destination file name.
+   */
+  resolveDownloadTitle(download, link, ytPath, cwd, env) {
+    var _a;
+    const spawn = this.getSpawnFunction();
+    if (!spawn)
+      return;
+    try {
+      const titleProcess = spawn(ytPath, ["--get-title", "--no-playlist", link], { cwd, env });
+      download.titleProcess = titleProcess;
+      let output = "";
+      (_a = titleProcess.stdout) == null ? void 0 : _a.on("data", (data) => {
+        output += data.toString();
+        if (output.length > 4096)
+          output = output.slice(-4096);
+      });
+      titleProcess.on("close", () => {
+        var _a2;
+        if (download.titleProcess === titleProcess)
+          download.titleProcess = void 0;
+        const title = output.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0 && !line.startsWith("[info]") && !line.startsWith("ERROR"));
+        if (!title)
+          return;
+        if (!download.name || download.name === link) {
+          download.name = title;
+          (_a2 = this.listView) == null ? void 0 : _a2.updateDownloadProgress();
+        }
+      });
+      titleProcess.on("error", () => {
+        if (download.titleProcess === titleProcess)
+          download.titleProcess = void 0;
+      });
+    } catch (error) {
+      console.warn("[Cross Player] Could not resolve download title", error);
+    }
+  }
+  /**
    * yt-dlp writes every stream to a temporary fragment first
    * (`Title.f137.mp4`, `Title.part`, ...). Those are not user media: queuing
    * them produced duplicate entries, notice spam and a queue that kept
@@ -4794,21 +4835,19 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
   getAggregateDownloadProgress() {
     const downloads = this.activeDownloads;
     if (downloads.length === 0) {
-      this.aggregateDownloadProgress = 0;
+      this.resetAggregateDownloadProgress();
       return 0;
     }
     let total = 0;
     for (const download of downloads) {
       total += this.getDownloadProgressValue(download);
     }
-    const average = total / downloads.length;
-    if (average > this.aggregateDownloadProgress) {
-      this.aggregateDownloadProgress = average;
-    }
-    return this.aggregateDownloadProgress;
+    const count = downloads.length + this.completedDownloadCount;
+    const aggregate = (total + this.completedDownloadCount * 100) / count;
+    return Math.min(100, Math.max(0, aggregate));
   }
   resetAggregateDownloadProgress() {
-    this.aggregateDownloadProgress = 0;
+    this.completedDownloadCount = 0;
   }
   async finalizeCompletedDownload(outputPaths, watchedFolder) {
     if (watchedFolder) {
@@ -4937,13 +4976,13 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
         const extraPaths = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
         env["PATH"] = extraPaths.join(":") + (env["PATH"] ? ":" + env["PATH"] : "");
       }
+      this.resolveDownloadTitle(downloadStatus, link, ytPath, cwd, env);
       const child = spawn(ytPath, args, { cwd, env });
       downloadStatus.childProcess = child;
       (_f = child.stdout) == null ? void 0 : _f.on("data", (data) => {
-        var _a2, _b2, _c2, _d2, _e2;
+        var _a2, _b2, _c2, _d2;
         const lines = data.toString().split("\n");
         for (const line of lines) {
-          const trimmedLine = line.trim();
           const outputMatch = line.match(/(?:Destination:|Merging formats into)\s+"?([^"]+?)"?\s*$/);
           if (outputMatch && outputMatch[1]) {
             this.setDownloadNameFromPath(downloadStatus, outputMatch[1]);
@@ -4956,10 +4995,6 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
                 downloadStatus.outputPaths.push(outputPath);
               }
             }
-          }
-          if (trimmedLine && !trimmedLine.startsWith("[") && downloadStatus.name === link) {
-            downloadStatus.name = trimmedLine;
-            (_b2 = this.listView) == null ? void 0 : _b2.updateDownloadProgress();
           }
           if (line.includes("[download]")) {
             const percentMatch = line.match(/(\d+\.\d+)%/);
@@ -4978,19 +5013,11 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
             if (etaMatch) {
               downloadStatus.eta = etaMatch[1];
             }
-            (_c2 = this.listView) == null ? void 0 : _c2.updateDownloadProgress();
-          }
-          if (line.includes("[youtube]")) {
-          }
-          if (line.includes("[info]")) {
-            const titleMatch = line.match(/\[info\]\s+(.*?):\s+Downloading/);
-            if (titleMatch && titleMatch[1]) {
-              downloadStatus.name = titleMatch[1];
-            }
+            (_b2 = this.listView) == null ? void 0 : _b2.updateDownloadProgress();
           }
           if (line.includes("[download] Destination:")) {
             this.setDownloadNameFromPath(downloadStatus, line.split("Destination:")[1]);
-            (_d2 = this.listView) == null ? void 0 : _d2.updateDownloadProgress();
+            (_c2 = this.listView) == null ? void 0 : _c2.updateDownloadProgress();
           }
           if (line.includes("[ExtractAudio]") || line.includes("[ffmpeg]") || line.includes("[Merger]")) {
             downloadStatus.status = "converting";
@@ -4999,7 +5026,7 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
             if (destMatch && destMatch[1]) {
               this.setDownloadNameFromPath(downloadStatus, destMatch[1]);
             }
-            (_e2 = this.listView) == null ? void 0 : _e2.updateDownloadProgress();
+            (_d2 = this.listView) == null ? void 0 : _d2.updateDownloadProgress();
           }
         }
       });
@@ -5023,27 +5050,46 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
         (_a2 = this.listView) == null ? void 0 : _a2.updateDownloadProgress();
       });
       child.on("close", (code) => {
-        var _a2, _b2;
+        var _a2, _b2, _c2, _d2;
+        const params = downloadStatus.params;
+        const canAutoRetry = code !== 0 && code !== null && downloadStatus.status !== "paused" && this.activeDownloads.includes(downloadStatus) && !!params && ((_a2 = downloadStatus.autoRetries) != null ? _a2 : 0) < MAX_AUTO_DOWNLOAD_RETRIES;
         if (code === 0) {
           downloadStatus.status = "completed";
           this.setDownloadProgress(downloadStatus, 100);
           const { watchedFolder } = this.data.settings;
-          const outputPaths = [...(_a2 = downloadStatus.outputPaths) != null ? _a2 : []];
+          const outputPaths = [...(_b2 = downloadStatus.outputPaths) != null ? _b2 : []];
           window.setTimeout(() => {
             void this.finalizeCompletedDownload(outputPaths, watchedFolder != null ? watchedFolder : "");
           }, 2e3);
+        } else if (canAutoRetry) {
+          downloadStatus.autoRetries = ((_c2 = downloadStatus.autoRetries) != null ? _c2 : 0) + 1;
+          downloadStatus.status = "downloading";
+          downloadStatus.error = void 0;
+          downloadStatus.progressValue = 0;
+          downloadStatus.progress = "0%";
+          downloadStatus.speed = "0";
+          downloadStatus.eta = "?";
+          downloadStatus.outputPaths = [];
+          window.setTimeout(() => {
+            if (this.activeDownloads.includes(downloadStatus) && !downloadStatus.childProcess) {
+              void this.startDownload(link, quality, type, cwd, downloadId);
+            }
+          }, 1500);
         } else if (downloadStatus.status !== "paused" && code !== null) {
           downloadStatus.status = "error";
           downloadStatus.error = `Exit code ${code}`;
         }
         downloadStatus.childProcess = void 0;
-        (_b2 = this.listView) == null ? void 0 : _b2.updateDownloadProgress();
+        (_d2 = this.listView) == null ? void 0 : _d2.updateDownloadProgress();
         if (downloadStatus.status === "completed") {
           window.setTimeout(() => {
             var _a3;
+            const wasInList = this.activeDownloads.some((d) => d.id === downloadId);
             this.activeDownloads = this.activeDownloads.filter((d) => d.id !== downloadId);
             if (this.activeDownloads.length === 0) {
               this.resetAggregateDownloadProgress();
+            } else if (wasInList) {
+              this.completedDownloadCount += 1;
             }
             (_a3 = this.listView) == null ? void 0 : _a3.updateDownloadProgress();
           }, 5e3);
@@ -5058,17 +5104,18 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
     }
   }
   cancelDownload(id) {
-    var _a;
+    var _a, _b;
     const dl = this.activeDownloads.find((d) => d.id === id);
     if (dl) {
       if (dl.childProcess) {
         dl.childProcess.kill();
       }
+      (_a = dl.titleProcess) == null ? void 0 : _a.kill();
       this.activeDownloads = this.activeDownloads.filter((d) => d.id !== id);
       if (this.activeDownloads.length === 0) {
         this.resetAggregateDownloadProgress();
       }
-      (_a = this.listView) == null ? void 0 : _a.updateDownloadProgress();
+      (_b = this.listView) == null ? void 0 : _b.updateDownloadProgress();
       new import_obsidian.Notice("Download cancelled");
     }
   }
@@ -5090,6 +5137,7 @@ var CrossPlayerPlugin = class extends import_obsidian.Plugin {
       const url = params.url;
       const quality = params.quality;
       const type = params.type;
+      dl.autoRetries = 0;
       const { downloadFolder, watchedFolder } = this.data.settings;
       const targetFolder = downloadFolder || watchedFolder;
       const absolutePath = this.buildAbsoluteVaultPath(targetFolder);
@@ -5447,7 +5495,7 @@ var CrossPlayerSettingTab = class extends import_obsidian.PluginSettingTab {
     new import_obsidian.Setting(containerEl).setName("Playback").setHeading();
     this.wireWatchedFolderRow(new import_obsidian.Setting(containerEl).setName("Watched Folder").setDesc("Current watched folder path (relative to vault root)."));
     this.wirePlaybackSpeedRow(new import_obsidian.Setting(containerEl).setName("Default Playback Speed").setDesc("The default speed when the player starts or resets."));
-    this.wireSpeedPresetsRow(new import_obsidian.Setting(containerEl).setName("Speed Presets").setDesc("Comma-separated speeds for the queue presets dropdown. Leave empty to hide it."));
+    this.wireSpeedPresetsRow(new import_obsidian.Setting(containerEl).setName("Speed Presets").setDesc("Comma-separated speeds for the queue Presets menu. Leave empty to hide it."));
     this.wireSleepTimerPresetsRow(new import_obsidian.Setting(containerEl).setName("Sleep Timer Presets").setDesc("Comma-separated minutes for the sleep timer menu. Leave empty to only offer Custom and End of current file."));
     this.wireSeekForwardRow(new import_obsidian.Setting(containerEl).setName("Seek Forward Seconds").setDesc("Number of seconds to seek forward."));
     this.wireSeekBackwardRow(new import_obsidian.Setting(containerEl).setName("Seek Backward Seconds").setDesc("Number of seconds to seek backward."));
@@ -5756,26 +5804,22 @@ var CrossPlayerListView = class extends import_obsidian.ItemView {
     };
     const presets = this.plugin.getSpeedPresets();
     if (presets.length > 0) {
-      const presetSelect = speedContainer.createEl("select", { cls: "cross-player-speed-presets" });
-      presetSelect.ariaLabel = "Speed presets";
-      const placeholder = presetSelect.createEl("option", { text: "Presets", value: "" });
-      placeholder.disabled = true;
-      for (const preset of presets) {
-        presetSelect.createEl("option", { text: `${preset.toFixed(1)}x`, value: preset.toFixed(1) });
-      }
-      this.syncPresetSelection(presetSelect, speed);
-      presetSelect.onchange = async () => {
-        const parsed = parseFloat(presetSelect.value);
-        if (!isFinite(parsed))
-          return;
-        this.captureScrollPosition();
-        if (this.plugin.mainView) {
-          await this.plugin.mainView.setPlaybackSpeed(parsed);
-        } else {
-          this.plugin.data.playbackSpeed = Math.min(10, Math.max(0.1, parsed));
-          await this.plugin.saveData(false);
-          this.updateSpeedDisplay();
+      const presetBtn = speedContainer.createEl("button", { cls: "cross-player-speed-presets" });
+      presetBtn.type = "button";
+      presetBtn.ariaLabel = "Speed presets";
+      presetBtn.createSpan({ text: "Presets" });
+      const presetChevron = presetBtn.createSpan({ cls: "cross-player-speed-presets-chevron" });
+      (0, import_obsidian.setIcon)(presetChevron, "chevron-down");
+      presetBtn.onclick = (evt) => {
+        evt.stopPropagation();
+        const currentSpeed = this.plugin.data.playbackSpeed || 1;
+        const menu = new import_obsidian.Menu();
+        for (const preset of presets) {
+          menu.addItem((item) => item.setTitle(`${preset.toFixed(1)}x`).setChecked(Math.abs(currentSpeed - preset) < 0.05).onClick(() => {
+            void this.applyPresetSpeed(preset);
+          }));
         }
+        menu.showAtMouseEvent(evt);
       };
     }
     const stats = this.plugin.getQueueStats();
@@ -6113,6 +6157,19 @@ var CrossPlayerListView = class extends import_obsidian.ItemView {
       addAction("x", "Cancel download", () => this.plugin.cancelDownload(download.id));
     }
   }
+  async applyPresetSpeed(preset) {
+    if (!isFinite(preset))
+      return;
+    this.captureScrollPosition();
+    const clamped = Math.min(10, Math.max(0.1, preset));
+    if (this.plugin.mainView) {
+      await this.plugin.mainView.setPlaybackSpeed(clamped);
+    } else {
+      this.plugin.data.playbackSpeed = clamped;
+      await this.plugin.saveData(false);
+      this.updateSpeedDisplay();
+    }
+  }
   updateSpeedDisplay() {
     const speedEl = this.contentEl.querySelector(".cross-player-speed-display");
     if (speedEl) {
@@ -6120,22 +6177,6 @@ var CrossPlayerListView = class extends import_obsidian.ItemView {
       speedEl.setText(`Speed: ${speed.toFixed(1)}x`);
       this.updateStatsDisplay();
     }
-    const presetSelect = this.contentEl.querySelector(".cross-player-speed-presets");
-    if (presetSelect) {
-      this.syncPresetSelection(presetSelect, this.plugin.data.playbackSpeed || 1);
-    }
-  }
-  syncPresetSelection(select, speed) {
-    const key = speed.toFixed(1);
-    let matched = false;
-    for (let i = 0; i < select.options.length; i++) {
-      const option2 = select.options[i];
-      if (option2.value !== "" && option2.value === key) {
-        matched = true;
-        break;
-      }
-    }
-    select.value = matched ? key : "";
   }
 };
 var CrossPlayerMainView = class extends import_obsidian.ItemView {
@@ -6332,14 +6373,18 @@ var CrossPlayerMainView = class extends import_obsidian.ItemView {
           break;
         case "ArrowRight":
           e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
           this.seek(seekSecondsForward);
           break;
         case "ArrowLeft":
           e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
           this.seek(-seekSecondsBackward);
           break;
       }
-    });
+    }, { capture: true });
     this.videoWrapperEl = container.createDiv({ cls: "cross-player-video-wrapper" });
     this.videoEl = this.videoWrapperEl.createEl("video");
     this.videoEl.controls = !this.shouldUseTouchOverlay();

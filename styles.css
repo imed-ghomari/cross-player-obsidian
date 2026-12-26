@@ -47,13 +47,33 @@
 }
 
 .cross-player-speed-presets {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: auto;
     font-size: 0.8em;
     color: var(--text-muted);
     background: var(--background-secondary);
     border: 1px solid var(--background-modifier-border);
     border-radius: 6px;
-    padding: 2px 4px;
-    max-width: 110px;
+    padding: 2px 6px;
+    box-shadow: none;
+    cursor: pointer;
+}
+
+.cross-player-speed-presets:hover {
+    color: var(--text-normal);
+    background: var(--background-modifier-hover);
+}
+
+.cross-player-speed-presets-chevron {
+    display: inline-flex;
+    align-items: center;
+}
+
+.cross-player-speed-presets-chevron svg {
+    width: 12px;
+    height: 12px;
 }
 
 .cross-player-stats {
